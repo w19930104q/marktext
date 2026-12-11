@@ -134,8 +134,15 @@ import { SpellcheckerLanguageCommand } from '@/commands'
 import { SpellChecker } from '@/spellchecker'
 import { isMac, animatedScrollTo } from '@/util'
 import { moveImageToFolder, uploadImage } from '@/util/fileSystem'
-import { guessClipboardFilePath, copyImageToClipboard, readImagePng, clipboardImagePath } from '@/util/clipboard'
+import {
+  copyImageToClipboard,
+  readImagePng,
+  clipboardImagePath,
+  resolveClipboardPasteImagePath
+} from '@/util/clipboard'
 import { dataURLToFile } from '@/util/dataURLToFile'
+import { saveImageToDocumentResources, isPathWithinDirectory } from '@/util/pastedImageStore'
+import { toPortableRelativeReference } from 'common/filesystem/imageNames'
 import { getCssForOptions, type PdfCssOptions } from '@/util/pdf'
 import {
   getTocHeadingScrollTop,
@@ -793,6 +800,28 @@ const imagePathAutoComplete = async (src: string) => {
   })
 }
 
+// Absolute directory clipboard screenshots are stored in for the current
+// document. Honors the relative-directory base (`file` = next to the document,
+// `project` = project root) and the `${filename}` directory-name placeholder.
+// Returns null for never-saved tabs, which cannot own a document resource dir.
+const resolveImageResourceDirectory = (): string | null => {
+  const file = currentFile.value
+  if (!file?.pathname || file.isPendingCreation) return null
+  const stem = file.filename.replace(/\.[^/.]+$/, '')
+  const directoryName = (imageRelativeDirectoryName.value || 'assets').replace(
+    /\${filename}/g,
+    () => stem
+  )
+  let baseDir = window.path.dirname(file.pathname)
+  if (imageRelativeDirectoryBase.value !== 'file') {
+    const rootPath = projectStore.ROOT_BASE(file.pathname)
+    if (rootPath && window.fileUtils.isChildOfDirectory(rootPath, file.pathname)) {
+      baseDir = rootPath
+    }
+  }
+  return window.path.join(baseDir, directoryName)
+}
+
 const imageAction = async (
   image: string | File,
   id: string | null,
@@ -801,26 +830,7 @@ const imageAction = async (
   if (!currentFile.value) return ''
   const { filename, pathname: currentPathname } = currentFile.value
 
-  // A pasted screenshot / bitmap clipboard comes in as a `data:` URL string
-  // rather than a file path. `moveImageToFolder` and `uploadImage` treat any
-  // string as a local path, which would silently keep the base64 inline — so
-  // normalize it back into a `File` up front and let the branches below handle
-  // it as binary.
-  if (typeof image === 'string' && image.startsWith('data:')) {
-    const file = dataURLToFile(image)
-    if (file) image = file
-  }
-
   const isTabSavedOnDisk = !!currentPathname && !currentFile.value.isPendingCreation
-  let relativeBasePath: string | null = isTabSavedOnDisk
-    ? window.path.dirname(currentPathname)
-    : null
-  if (isTabSavedOnDisk && imageRelativeDirectoryBase.value !== 'file') {
-    const rootPath = projectStore.ROOT_BASE(currentPathname)
-    if (rootPath && window.fileUtils.isChildOfDirectory(rootPath, currentPathname)) {
-      relativeBasePath = rootPath
-    }
-  }
 
   const getResolvedImagePath = (imagePath: string) => {
     const replacement = isTabSavedOnDisk
@@ -830,10 +840,57 @@ const imageAction = async (
   }
 
   const resolvedGlobalImageFolderPath = getResolvedImagePath(imageFolderPath.value)
-  const resolvedImageRelativeDirectoryName = getResolvedImagePath(imageRelativeDirectoryName.value)
-  const resolvedImageRelativeFullDirectoryPath = relativeBasePath
-    ? window.path.join(relativeBasePath, resolvedImageRelativeDirectoryName)
+  const resolvedImageRelativeFullDirectoryPath = isTabSavedOnDisk
+    ? resolveImageResourceDirectory()
     : null
+
+  // Clipboard screenshots are the one image source that arrives as a `data:`
+  // URL (the engine reads the clipboard File as base64 before calling us).
+  // For the default folder action, persist each bitmap under a unique name in
+  // the document's own resource directory and return a portable relative ref:
+  // continuous pastes then never overwrite each other, and moving the document
+  // folder keeps every image reachable. The bounded writer keeps the 50-paste
+  // memory peak controlled.
+  if (
+    typeof image === 'string' &&
+    image.startsWith('data:') &&
+    isTabSavedOnDisk &&
+    imageInsertAction.value === 'folder' &&
+    resolvedImageRelativeFullDirectoryPath
+  ) {
+    try {
+      const saved = await saveImageToDocumentResources({
+        documentPath: currentPathname,
+        image,
+        resourceDir: resolvedImageRelativeFullDirectoryPath
+      })
+      return saved.relativeSrc
+    } catch (error) {
+      log.error('Failed to save pasted image into document resources:', error)
+      // Fall through to the generic branches with the data URL normalized to a File.
+      const file = dataURLToFile(image)
+      if (file) image = file
+    }
+  } else if (typeof image === 'string' && image.startsWith('data:')) {
+    // `moveImageToFolder` and `uploadImage` treat any string as a local path,
+    // which would silently keep the base64 inline — normalize it to a File.
+    const file = dataURLToFile(image)
+    if (file) image = file
+  }
+
+  // The clipboard bridge may already have written a screenshot directly into
+  // the document resource directory with a unique name. Keep that in-place
+  // relative reference instead of copying it into the configured global folder.
+  if (
+    typeof image === 'string' &&
+    isTabSavedOnDisk &&
+    resolvedImageRelativeFullDirectoryPath &&
+    isPathWithinDirectory(image, resolvedImageRelativeFullDirectoryPath)
+  ) {
+    const relativePath = window.path.relative(window.path.dirname(currentPathname), image)
+    return toPortableRelativeReference(relativePath)
+  }
+
   let destImagePath = ''
   switch (imageInsertAction.value) {
     case 'upload': {
@@ -1787,7 +1844,18 @@ onMounted(() => {
     plantumlServer: preferencesStore.plantumlServer,
     spellcheckEnabled: spellcheckerEnabled.value,
     spellcheckHideMarks: spellcheckerNoUnderline.value,
-    clipboardFilePath: guessClipboardFilePath,
+    // Screenshot bitmaps are persisted straight into the document resource
+    // directory with unique names (folder action); copied image files still
+    // resolve through their clipboard file reference.
+    clipboardFilePath: () =>
+      resolveClipboardPasteImagePath({
+        documentPath:
+          currentFile.value?.pathname && !currentFile.value.isPendingCreation
+            ? currentFile.value.pathname
+            : null,
+        resourceDir: resolveImageResourceDirectory(),
+        saveBitmap: imageInsertAction.value === 'folder'
+      }),
     // Read the OS clipboard's plain text for "Paste as Plain Text" (execCommand('paste') no longer fires).
     clipboardText: () => window.electron.clipboard.readText(),
     clipboardWriteText: window.electron.clipboard.writeText,

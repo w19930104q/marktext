@@ -1,4 +1,9 @@
 import { isLinux } from './index'
+import {
+  createUniqueImageName,
+  resolveResourceDirectoryName,
+  DEFAULT_IMAGE_RESOURCE_DIR
+} from 'common/filesystem/imageNames'
 
 interface ImageClipboardFallback {
   text: string
@@ -88,4 +93,62 @@ export const guessClipboardFilePath = async(): Promise<string> => {
   } catch {
     return ''
   }
+}
+
+export interface ClipboardPasteImageOptions {
+  /** Absolute path of the saved target document; null/empty for unsaved tabs. */
+  documentPath: string | null
+  /**
+   * Absolute target resource directory. When omitted it is derived as
+   * `<documentDir>/<resourceDirName>`; the editor passes the directory resolved
+   * from its relative-directory base/name preferences.
+   */
+  resourceDir?: string | null
+  /** Configured relative resource directory name (supports `${filename}`). */
+  resourceDirName?: string | null
+  /**
+   * Persist bitmap-only clipboards directly to the resource directory. The
+   * editor enables this for the folder insert action; upload/path actions keep
+   * the engine's data-URL path so their existing semantics run.
+   */
+  saveBitmap?: boolean
+}
+
+/**
+ * Resolve the clipboard image for a paste to a final on-disk path.
+ *
+ * Copied image files (clipboard `text/uri-list`, e.g. a file copied in the
+ * Finder) keep the existing path resolution. A bitmap-only screenshot is
+ * written directly by the main process into the document's own resource
+ * directory under a unique name, so the engine never has to round-trip the
+ * bitmap through a base64 data URL. Returns `''` when no image path is
+ * available; the engine then falls back to the paste `File` / data URL.
+ */
+export const resolveClipboardPasteImagePath = async(
+  options: ClipboardPasteImageOptions
+): Promise<string> => {
+  const fileReference = await guessClipboardFilePath()
+  if (fileReference) return fileReference
+
+  const { documentPath } = options
+  if (!options.saveBitmap || !documentPath) return ''
+
+  const resourceDir =
+    options.resourceDir ??
+    window.path.join(
+      window.path.dirname(documentPath),
+      resolveResourceDirectoryName(
+        options.resourceDirName ?? DEFAULT_IMAGE_RESOURCE_DIR,
+        documentPath
+      )
+    )
+  const targetPath = window.path.join(resourceDir, createUniqueImageName({ extension: '.png' }))
+
+  try {
+    const result = await window.electron.clipboard.saveBitmapFile(targetPath)
+    if (result?.ok) return result.path
+  } catch {
+    // Fall through to the DataTransfer File / data-URL paste path.
+  }
+  return ''
 }

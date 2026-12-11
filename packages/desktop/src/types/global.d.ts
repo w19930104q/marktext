@@ -8,7 +8,8 @@ import type {
   BootInfo,
   PlantumlFetchResult,
   SaveDialogRequest,
-  ClipboardImageWriteOptions
+  ClipboardImageWriteOptions,
+  ClipboardSaveBitmapResult
 } from '@shared/types/ipc'
 import type { MenuTemplate, MenuPopupPosition } from '@shared/types/menu'
 import type { SerializedStat } from '@shared/types/files'
@@ -49,6 +50,7 @@ declare global {
     writeText(text: string): Promise<boolean>
     readText(): Promise<string>
     guessFilePath(): Promise<string | null>
+    saveBitmapFile(targetPath: string): Promise<ClipboardSaveBitmapResult | null>
     writeImage(png: Uint8Array, options?: ClipboardImageWriteOptions): Promise<boolean>
     beginImageCopy(marker?: string): Promise<number | null>
     cancelImageCopy(ticket: number): Promise<void>

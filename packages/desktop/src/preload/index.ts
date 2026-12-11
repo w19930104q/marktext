@@ -80,6 +80,8 @@ const clipboardAPI = {
   writeText: (text: string) => invoke('mt::clipboard::write-text', text),
   readText: () => invoke('mt::clipboard::read-text'),
   guessFilePath: () => invoke('mt::clipboard::guess-file-path'),
+  saveBitmapFile: (targetPath: string) =>
+    invoke('mt::clipboard::save-bitmap-file', { targetPath }),
   writeImage: (
     png: Uint8Array,
     options?: ClipboardImageWriteOptions

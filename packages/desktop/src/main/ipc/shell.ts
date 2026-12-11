@@ -1,7 +1,9 @@
 import { ipcMain, shell, clipboard } from 'electron'
 import log from 'electron-log'
+import path from 'path'
+import { ensureDir, writeFile } from 'fs-extra'
 import { fileURLToPath } from 'url'
-import type { ClipboardImageWriteOptions } from '@shared/types/ipc'
+import type { ClipboardImageWriteOptions, ClipboardSaveBitmapRequest } from '@shared/types/ipc'
 import { writeClipboardImage } from './clipboardImage'
 
 export const registerShellHandlers = (): void => {
@@ -79,4 +81,39 @@ export const registerShellHandlers = (): void => {
       return ''
     }
   })
+
+  // Persist the OS clipboard bitmap directly to a renderer-chosen unique path.
+  // Going through the main process avoids a base64 data-URL round trip through
+  // the sandboxed renderer for every screenshot paste.
+  ipcMain.handle(
+    'mt::clipboard::save-bitmap-file',
+    async(_e, request: ClipboardSaveBitmapRequest) => {
+      try {
+        const targetPath = request?.targetPath
+        if (!targetPath || typeof targetPath !== 'string')
+          return { ok: false as const, error: 'Missing target path' }
+
+        let buffer: Buffer | null = null
+        const items = await clipboard.read()
+        const item = items.find((entry) => entry.types.includes('image/png'))
+        if (item) {
+          const blob = await item.getType('image/png')
+          buffer = Buffer.from(await blob.arrayBuffer())
+        }
+        if (!buffer || buffer.length === 0) return null
+
+        await ensureDir(path.dirname(targetPath))
+        // The renderer generates a unique name per paste; `wx` turns any
+        // unexpected collision into an error instead of overwriting a file.
+        await writeFile(targetPath, buffer, { flag: 'wx' })
+        return { ok: true as const, path: targetPath, bytes: buffer.length }
+      } catch (err) {
+        log.error('clipboard.save-bitmap-file failed:', err)
+        return {
+          ok: false as const,
+          error: err instanceof Error ? err.message : String(err)
+        }
+      }
+    }
+  )
 }

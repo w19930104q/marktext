@@ -26,6 +26,7 @@ import { normalizeAndResolvePath, resolveLocalLinkTarget, writeFile } from '../.
 
 import { documentWrites } from '../../filesystem/documentWrites'
 import { getPath } from '../../utils'
+import { bundleHtmlImages } from '../../utils/exportHtmlAssets'
 import pandoc, {
   PANDOC_EXPORT_FORMATS,
   formatLinksMedia,
@@ -122,6 +123,7 @@ const handleResponseForExport = async(e: IpcMainEvent, payload: ExportPayload): 
   if (filePath && !canceled) {
     try {
       await assertExportDestination(pathname, filePath)
+      let bundledImages = 0
       if (type === 'pdf') {
         // Generate PDF bookmarks from tagged h1–h6 structure (#2989).
         const options: Electron.PrintToPDFOptions = {
@@ -137,9 +139,31 @@ const handleResponseForExport = async(e: IpcMainEvent, payload: ExportPayload): 
         if (!content) {
           throw new Error('No HTML content found.')
         }
-        await writeFile(filePath, content, extension, 'utf8')
+        // Bundle local images next to the HTML so the exported webpage is
+        // portable instead of pointing at absolute file:// paths (#80202).
+        let exportHtml = content
+        try {
+          const bundled = await bundleHtmlImages({
+            html: content,
+            htmlFilePath: filePath,
+            sourceDir: pathname ? path.dirname(pathname) : undefined
+          })
+          exportHtml = bundled.html
+          bundledImages = bundled.copiedCount + bundled.reusedCount
+          if (bundled.unresolvedRefs.length > 0) {
+            log.warn(
+              `HTML export left ${bundled.unresolvedRefs.length} image reference(s) unresolved:`,
+              bundled.unresolvedRefs
+            )
+          }
+        } catch (bundleError) {
+          // A bundling failure must not lose the export: write the HTML with
+          // its original references, which still works on this machine.
+          log.error('Error while bundling export images:', bundleError)
+        }
+        await writeFile(filePath, exportHtml, extension, 'utf8')
       }
-      win.webContents.send('mt::export-success', { type, filePath })
+      win.webContents.send('mt::export-success', { type, filePath, bundledImages })
     } catch (err) {
       log.error('Error while exporting:', err)
       const ERROR_MSG =

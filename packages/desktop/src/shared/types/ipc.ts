@@ -21,6 +21,15 @@ export interface ClipboardImageWriteOptions {
   html?: string
 }
 
+export interface ClipboardSaveBitmapRequest {
+  /** Absolute destination path chosen by the renderer with a unique file name. */
+  targetPath: string
+}
+
+export type ClipboardSaveBitmapResult =
+  | { ok: true; path: string; bytes: number }
+  | { ok: false; error: string }
+
 export type PlantumlFetchResult =
   { ok: true; mime: string; data: Uint8Array } | { ok: false; error: string }
 
@@ -44,6 +53,10 @@ export interface IpcInvokeChannels extends StateIpcInvokeChannels {
   'mt::ask-for-image-path': { args: []; ret: string[] }
   'mt::boot-info-async': { args: []; ret: BootInfo }
   'mt::clipboard::guess-file-path': { args: []; ret: string | null }
+  'mt::clipboard::save-bitmap-file': {
+    args: [request: ClipboardSaveBitmapRequest]
+    ret: ClipboardSaveBitmapResult | null
+  }
   'mt::clipboard::read-text': { args: []; ret: string }
   'mt::link::fetch-html': { args: [url: string]; ret: string }
   'mt::clipboard::write-image': {
@@ -230,7 +243,9 @@ export interface IpcMainEventChannels extends StateIpcMainEvents {
   'mt::editor-paragraph-action': [payload: { type: string }]
   'mt::editor-rename-file': []
   'mt::execute-command-by-id': [commandId: string]
-  'mt::export-success': [payload: { type: string; filePath: string; linksMedia?: boolean }]
+  'mt::export-success': [
+    payload: { type: string; filePath: string; linksMedia?: boolean; bundledImages?: number }
+  ]
   'mt::export-with-pandoc': [target: string]
   'mt::invalidate-image-cache': []
   'mt::keybindings-response': [bindings: Readonly<Record<string, string>>]
