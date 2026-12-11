@@ -13,12 +13,14 @@
           :text-direction="textDirection"
           :platform="platform"
         />
-        <source-code
-          v-if="sourceCode"
-          :markdown="markdown"
-          :muya-index-cursor="muyaIndexCursor"
-          :text-direction="textDirection"
-        />
+        <KeepAlive>
+          <source-code
+            v-if="sourceCode"
+            :markdown="markdown"
+            :muya-index-cursor="muyaIndexCursor"
+            :text-direction="textDirection"
+          />
+        </KeepAlive>
       </div>
     </div>
     <tab-notifications />

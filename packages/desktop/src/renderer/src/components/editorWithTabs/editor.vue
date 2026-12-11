@@ -1504,6 +1504,7 @@ interface FileChangePayload {
   muyaIndexCursor?: unknown
   blocks?: unknown
   isReload?: boolean
+  sourceCursorChanged?: boolean
 }
 
 const handleFileChange = (payload: unknown) => {
@@ -1516,7 +1517,8 @@ const handleFileChange = (payload: unknown) => {
     history: payloadHistory,
     scrollTop,
     isReload,
-    reason
+    reason,
+    sourceCursorChanged
   } = (payload ?? {}) as FileChangePayload
   if (!editor.value) return
   const container = getScrollContainer()
@@ -1524,9 +1526,9 @@ const handleFileChange = (payload: unknown) => {
 
   if (typeof newMarkdown === 'string') {
     captureHeadingFolds()
-    // Returning from source-code mode: the WYSIWYG engine is never unmounted
-    // while source mode is up (index.vue overlays it via `v-if`), so it still
-    // holds the PRE-source-mode document and undo history. Record the bulk
+    // Returning from source-code mode: the WYSIWYG engine stays mounted for the
+    // window lifetime, so it still holds the pre-source-mode document and undo
+    // history. Record a bulk source edit as a SINGLE engine undo boundary via
     // source-mode edit as a SINGLE engine undo boundary via `replaceContent`
     // (PG14 parity): the first Ctrl+Z after the handoff reverts the entire
     // source-mode change in one step, matching legacy muyajs' full-state
@@ -1535,34 +1537,46 @@ const handleFileChange = (payload: unknown) => {
     // incremental pick/drop walker), so arbitrary block-type changes round-trip
     // safely.
     //
-    // Detection: only sourceCode.vue's onBeforeUnmount emits `file-changed` with
-    // a source-mode index cursor AND no block-key `cursor` AND no `history`
-    // (see sourceCode.vue ~L368). Every tab-switch / file-reload emitter in
-    // editor.ts carries both `cursor` and `history` alongside, so requiring
-    // those absent reliably isolates the WYSIWYG<-source handoff from a tab
-    // activation that merely replays a tab's persisted `muyaIndexCursor`.
+    // Detection: sourceCode.vue emits `reason: 'source-handoff'` when its cached
+    // view is deactivated or unmounted, with a source index cursor and no
+    // block-key cursor/history. The heuristic below also covers older payloads.
     const isSourceModeHandoff =
       reason === 'source-handoff' ||
       (isIndexCursor(muyaIndexCursor) && !newCursor && payloadHistory == null)
 
     if (isSourceModeHandoff) {
-      // Record source edits as one undo boundary; remap the caret even when content is unchanged.
-      loadingContent = true
-      try {
-        editor.value.replaceContent(newMarkdown, preSourceModeSelection)
-        if (id) {
-          engineHistoryByTab.set(id, editor.value.getHistory())
-          if (currentFile.value?.id === id)
-            currentFile.value.history = makeSyntheticHistory(id, newMarkdown)
-        }
-      } finally {
-        loadingContent = false
-      }
+      const isSameRenderedDocument =
+        typeof newMarkdown === 'string' && newMarkdown === renderedMarkdown
+      const preservedSelection = preSourceModeSelection
       preSourceModeSelection = null
-      editorStore.UPDATE_TOC(editor.value.getTOC())
-      // Map the CodeMirror `{ line, ch }` cursor onto a block-key cursor so the
-      // WYSIWYG caret lands where the source-mode cursor was (PG2).
-      if (isIndexCursor(muyaIndexCursor)) editor.value.setCursorByOffset(muyaIndexCursor)
+
+      if (!isSameRenderedDocument) {
+        // Record source edits as one undo boundary. Unchanged toggles skip the
+        // 20k-line parse/rebuild entirely; the live engine and its history are
+        // already the document shown before entering source mode.
+        loadingContent = true
+        try {
+          editor.value.replaceContent(newMarkdown, preservedSelection)
+          if (id) {
+            engineHistoryByTab.set(id, editor.value.getHistory())
+            if (currentFile.value?.id === id)
+              currentFile.value.history = makeSyntheticHistory(id, newMarkdown)
+          }
+        } finally {
+          loadingContent = false
+        }
+        editorStore.UPDATE_TOC(editor.value.getTOC())
+      }
+
+      if (sourceCursorChanged === false && preservedSelection) {
+        // The source caret did not move; restore the exact block-key selection
+        // captured on entry instead of running the expensive sentinel rebuild.
+        editor.value.setSelection(preservedSelection)
+      } else if (isIndexCursor(muyaIndexCursor)) {
+        // Map the CodeMirror `{ line, ch }` cursor onto a block-key cursor so the
+        // WYSIWYG caret lands where the source-mode cursor was (PG2).
+        editor.value.setCursorByOffset(muyaIndexCursor)
+      }
     } else if (isReload) {
       // Keep external disk reloads undoable, restoring the pre-reload document on the first undo.
       if (id) {

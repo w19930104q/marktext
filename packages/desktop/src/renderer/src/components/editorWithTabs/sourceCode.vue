@@ -2,6 +2,7 @@
   <div
     ref="sourceCodeContainer"
     class="source-code"
+    :class="{ 'source-code--virtual': isVirtualScroll }"
     @scroll.passive="handleScroll"
   />
 </template>
@@ -12,7 +13,17 @@ import {
   captureSourceHistory,
   restoreSourceHistory
 } from '../../services/documentMode'
-import { ref, shallowRef, markRaw, watch, onMounted, onBeforeUnmount, nextTick } from 'vue'
+import {
+  ref,
+  shallowRef,
+  markRaw,
+  watch,
+  onMounted,
+  onBeforeUnmount,
+  onActivated,
+  onDeactivated,
+  nextTick
+} from 'vue'
 import { useEditorStore } from '@/store/editor'
 import { usePreferencesStore } from '@/store/preferences'
 
@@ -36,6 +47,14 @@ interface MuyaIndexCursorLike {
   focus: CodeMirror.Position
 }
 
+// Full-line rendering keeps the original outer-scroll/Toc coordinate model for
+// ordinary documents. Very large documents use CodeMirror's viewport window so
+// a 20k-line switch does not create and layout a 600k-pixel DOM subtree.
+const VIRTUAL_SCROLL_LINE_THRESHOLD = 2000
+const VIRTUAL_VIEWPORT_MARGIN = 24
+const countMarkdownLines = (markdown: string): number =>
+  markdown ? markdown.split('\n').length : 0
+
 const props = defineProps<{
   markdown?: string
   muyaIndexCursor?: unknown
@@ -49,9 +68,18 @@ const sourceCodeContainer = ref<HTMLDivElement | null>(null)
 
 const editor = shallowRef<CodeMirror.Editor | null>(null)
 const viewDestroyed = ref(false)
+const isVirtualScroll = ref(
+  countMarkdownLines(props.markdown ?? '') > VIRTUAL_SCROLL_LINE_THRESHOLD
+)
 const tabId = ref<string | null>(null)
 let resizeObserver: ResizeObserver | undefined
 let releaseViewState: (() => void) | undefined
+let handoffCommitted = false
+let initialActivationPending = true
+let activationSelectionKey = ''
+let lastCommittedMarkdown = ''
+let activationToken = 0
+let activationFrame = 0
 
 const {
   theme,
@@ -67,6 +95,63 @@ const { currentFile: currentTab } = storeToRefs(editorStore)
 const isValidMuyaIndexCursor = (cursor: unknown): cursor is MuyaIndexCursorLike => {
   const c = cursor as MuyaIndexCursorLike | null | undefined
   return !!(c && c.anchor && c.focus)
+}
+
+const clampCodeMirrorPosition = (
+  cm: CodeMirror.Editor,
+  position: CodeMirror.Position | null | undefined
+): CodeMirror.Position => {
+  const lineCount = cm.lineCount()
+  const line = Math.min(Math.max(Math.floor(position?.line ?? 0), 0), Math.max(lineCount - 1, 0))
+  const lineLength = cm.getLine(line)?.length ?? 0
+  const ch = Math.min(Math.max(Math.floor(position?.ch ?? 0), 0), lineLength)
+  return { line, ch }
+}
+
+const applyMuyaIndexCursor = (
+  cm: CodeMirror.Editor,
+  cursor: unknown,
+  options: { scroll?: boolean } = {}
+): boolean => {
+  if (!isValidMuyaIndexCursor(cursor)) return false
+  cm.setSelection(
+    clampCodeMirrorPosition(cm, cursor.anchor),
+    clampCodeMirrorPosition(cm, cursor.focus),
+    { scroll: options.scroll ?? false }
+  )
+  return true
+}
+
+const selectionSignature = (cm: CodeMirror.Editor): string =>
+  cm
+    .listSelections()
+    .map(({ anchor, head }) => `${anchor.line}:${anchor.ch}-${head.line}:${head.ch}`)
+    .join(',')
+
+const getSourceScrollContainer = (): HTMLElement => {
+  if (isVirtualScroll.value) {
+    const scroller = editor.value?.getScrollerElement?.()
+    if (scroller) return scroller
+  }
+  return sourceCodeContainer.value ?? document.body
+}
+
+const revealCaretInOuterContainer = (cm: CodeMirror.Editor): void => {
+  const container = getSourceScrollContainer()
+  if (!container) return
+  const caret = cm.getCursor('head')
+  const coords = cm.cursorCoords(caret, 'window')
+  const containerRect = container.getBoundingClientRect()
+  const top = coords.top - containerRect.top + container.scrollTop
+  const bottom = coords.bottom - containerRect.top + container.scrollTop
+  const viewportTop = container.scrollTop
+  const viewportBottom = viewportTop + container.clientHeight
+
+  if (top < viewportTop + 24) {
+    container.scrollTop = Math.max(0, top - 24)
+  } else if (bottom > viewportBottom - 24) {
+    container.scrollTop = Math.max(0, bottom - container.clientHeight + 48)
+  }
 }
 
 watch(
@@ -197,10 +282,19 @@ const handleFileChange = (payload: unknown) => {
     tabId.value = id
   }
 
+  if (typeof newMarkdown === 'string') {
+    const nextVirtual = countMarkdownLines(newMarkdown) > VIRTUAL_SCROLL_LINE_THRESHOLD
+    if (nextVirtual !== isVirtualScroll.value) {
+      isVirtualScroll.value = nextVirtual
+      editor.value?.setOption('viewportMargin', nextVirtual ? VIRTUAL_VIEWPORT_MARGIN : Infinity)
+    }
+  }
+
   if (typeof newMarkdown === 'string' && editor.value.getValue() !== newMarkdown) {
     editor.value.setValue(newMarkdown)
   }
   if (!isSameTabReload) restoreSourceHistory(id, editor.value)
+  if (typeof newMarkdown === 'string') lastCommittedMarkdown = newMarkdown
 
   if (isValidMuyaIndexCursor(muyaIndexCursor)) {
     const { anchor, focus } = muyaIndexCursor
@@ -355,6 +449,75 @@ const saveContent = (cm: CodeMirror.Editor) => {
   }
 }
 
+const commitSourceHandoff = (options: { captureHistory?: boolean } = {}): void => {
+  const cm = editor.value
+  const id = tabId.value
+  if (!cm || !id || handoffCommitted) return
+
+  handoffCommitted = true
+  saveContent(cm)
+  if (options.captureHistory) {
+    captureSourceHistory(id, cm, editorStore.tabs.find((tab) => tab.id === id)?.markdown)
+  }
+
+  const { cursor, markdown: newMarkdown } = getMarkdownAndCursor(cm)
+  const committedTab = editorStore.tabs.find((tab) => tab.id === id)
+  lastCommittedMarkdown = committedTab?.markdown ?? newMarkdown
+  bus.emit('file-changed', {
+    reason: 'source-handoff',
+    id,
+    markdown: newMarkdown,
+    muyaIndexCursor: cursor,
+    renderCursor: true,
+    sourceCursorChanged: selectionSignature(cm) !== activationSelectionKey
+  })
+}
+
+const activateCachedSource = async (token: number): Promise<void> => {
+  const cm = editor.value
+  const container = sourceCodeContainer.value
+  if (!cm || !container) return
+
+  handoffCommitted = false
+  await nextTick()
+  if (token !== activationToken || editor.value !== cm) return
+
+  const tab = currentTab.value
+  const latestMarkdown = tab?.markdown ?? props.markdown ?? ''
+  if (latestMarkdown && latestMarkdown !== lastCommittedMarkdown) {
+    cm.setValue(latestMarkdown)
+    // The WYSIWYG view owns the intervening edits; start this cached source
+    // session at that document instead of merging a stale CodeMirror baseline.
+    cm.clearHistory()
+    lastCommittedMarkdown = latestMarkdown
+  }
+
+  const cursor = tab?.muyaIndexCursor ?? props.muyaIndexCursor
+  if (!applyMuyaIndexCursor(cm, cursor, { scroll: false })) {
+    // A cached editor already owns its caret/selection. Do not reset it to the
+    // first line merely because the store cursor was absent.
+    cm.setSelection(cm.getCursor('anchor'), cm.getCursor('head'), { scroll: false })
+  }
+  activationSelectionKey = selectionSignature(cm)
+  cm.focus()
+
+  if (activationFrame) cancelAnimationFrame(activationFrame)
+  activationFrame = requestAnimationFrame(() => {
+    activationFrame = 0
+    revealCaretInOuterContainer(cm)
+  })
+
+  releaseViewState?.()
+  releaseViewState = registerSourceViewState({
+    documentId: () => tabId.value,
+    view: { editor: cm, container: getSourceScrollContainer() }
+  })
+  registerSourceView(async () => {
+    if (editor.value) saveContent(editor.value)
+  })
+  documentViewChanged()
+}
+
 let headingMarkdown = ''
 let headingLines: number[] = []
 
@@ -375,7 +538,7 @@ const setActiveHeadingAtLine = (line: number): void => {
 }
 
 const updateActiveHeadingFromScroll = (): void => {
-  const container = sourceCodeContainer.value
+  const container = getSourceScrollContainer()
   if (!container || !editor.value) return
   const top = container.getBoundingClientRect().top + 80
   const line = editor.value.lineAtHeight(top, 'window')
@@ -405,8 +568,8 @@ const handleScrollToHeader = (slug: unknown) => {
   const line = findMarkdownHeadingLine(editor.value.getValue(), index)
   if (line < 0) return
   // `.source-code` is the scroll container (CodeMirror renders full-height with
-  // viewportMargin: Infinity, so its own scroller never scrolls).
-  scrollSourceEditorToLine(editor.value, line, sourceCodeContainer.value)
+  // viewportMargin: Infinity for small docs; large docs use CodeMirror's scroller.
+  scrollSourceEditorToLine(editor.value, line, getSourceScrollContainer())
 }
 
 onMounted(() => {
@@ -428,7 +591,7 @@ onMounted(() => {
     styleActiveLine: true,
     extraKeys: getSourceExtraKeys(isWindows),
     direction: textDirection,
-    viewportMargin: Infinity
+    viewportMargin: isVirtualScroll.value ? VIRTUAL_VIEWPORT_MARGIN : Infinity
   }
 
   if (railscastsThemes.includes(theme.value)) {
@@ -455,17 +618,19 @@ onMounted(() => {
     event.stopPropagation()
   })
 
-  if (isValidMuyaIndexCursor(muyaIndexCursor)) {
-    const { anchor, focus } = muyaIndexCursor
-    codeMirrorInstance.setSelection(anchor, focus, { scroll: true })
-  } else {
-    setCursorAtFirstLine(codeMirrorInstance)
-  }
-
   restoreSourceHistory(id, codeMirrorInstance)
   editor.value = codeMirrorInstance
   tabId.value = id
   updateSelectionWordCount(codeMirrorInstance)
+  lastCommittedMarkdown = codeMirrorInstance.getValue()
+
+  // Restore the caret after history restoration: restoring a cached document
+  // can call setValue(), which resets the selection to the first line.
+  if (!applyMuyaIndexCursor(codeMirrorInstance, muyaIndexCursor, { scroll: true })) {
+    setCursorAtFirstLine(codeMirrorInstance)
+  }
+  activationSelectionKey = selectionSignature(codeMirrorInstance)
+  requestAnimationFrame(() => revealCaretInOuterContainer(codeMirrorInstance))
 
   // Pane resizing rewraps lines without triggering CodeMirror's window-resize listener.
   let measuredWidth = 0
@@ -480,9 +645,10 @@ onMounted(() => {
 
   releaseViewState = registerSourceViewState({
     documentId: () => tabId.value,
-    view: { editor: codeMirrorInstance, container }
+    view: { editor: codeMirrorInstance, container: getSourceScrollContainer() }
   })
   codeMirrorInstance.on('cursorActivity', documentViewChanged)
+  codeMirrorInstance.on('scroll', handleScroll)
   listenChange(codeMirrorInstance)
   registerSourceView(async () => {
     if (editor.value) saveContent(editor.value)
@@ -490,18 +656,13 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  if (activationFrame) cancelAnimationFrame(activationFrame)
   releaseViewState?.()
   editor.value?.off('cursorActivity', documentViewChanged)
+  editor.value?.off('scroll', handleScroll)
   resizeObserver?.disconnect()
   registerSourceView(null)
-  if (editor.value) {
-    saveContent(editor.value)
-    captureSourceHistory(
-      tabId.value,
-      editor.value,
-      editorStore.tabs.find((tab) => tab.id === tabId.value)?.markdown
-    )
-  }
+  commitSourceHandoff({ captureHistory: true })
   viewDestroyed.value = true
 
   bus.off('file-loaded', handleFileChange)
@@ -513,17 +674,27 @@ onBeforeUnmount(() => {
   editorStore.SET_SELECTION_WORD_COUNT(null)
   lastSelectionKey = ''
   bus.off('scroll-to-header', handleScrollToHeader)
+})
 
-  if (editor.value) {
-    const { cursor, markdown: newMarkdown } = getMarkdownAndCursor(editor.value)
-    bus.emit('file-changed', {
-      reason: 'source-handoff',
-      id: tabId.value,
-      markdown: newMarkdown,
-      muyaIndexCursor: cursor,
-      renderCursor: true
-    })
+onActivated(() => {
+  if (!editor.value || initialActivationPending) {
+    initialActivationPending = false
+    return
   }
+  activationToken += 1
+  void activateCachedSource(activationToken)
+})
+
+onDeactivated(() => {
+  activationToken += 1
+  if (activationFrame) {
+    cancelAnimationFrame(activationFrame)
+    activationFrame = 0
+  }
+  commitSourceHandoff()
+  releaseViewState?.()
+  releaseViewState = undefined
+  registerSourceView(null)
 })
 </script>
 
@@ -531,6 +702,18 @@ onBeforeUnmount(() => {
 .source-code {
   height: 100%;
   box-sizing: border-box;
+  overflow: auto;
+}
+.source-code.source-code--virtual {
+  overflow: hidden;
+}
+.source-code.source-code--virtual .CodeMirror {
+  height: 100%;
+  margin-top: 0;
+  margin-bottom: 0;
+}
+.source-code.source-code--virtual .CodeMirror-scroll {
+  height: 100%;
   overflow: auto;
 }
 .source-code .CodeMirror {
